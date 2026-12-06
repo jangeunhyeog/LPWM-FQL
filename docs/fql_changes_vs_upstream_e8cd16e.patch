@@ -1,0 +1,1119 @@
+diff --git a/agents/fql.py b/agents/fql.py
+index efcef11..e1fee8a 100644
+--- a/agents/fql.py
++++ b/agents/fql.py
+@@ -19,13 +19,24 @@ class FQLAgent(flax.struct.PyTreeNode):
+     network: Any
+     config: Any = nonpytree_field()
+ 
++    def critic_inputs(self, observations):
++        """critic(과 target critic) 이 받는 입력.
++
++        critic_bc_features=True 면 critic 은 자기 encoder 없이 actor_bc_flow 의 encoder 출력을 쓴다.
++        stop_gradient 이므로 그 encoder 는 BC loss 로만 학습되고, TD loss 는 critic MLP 만 바꾼다.
++        """
++        if self.config.get('critic_bc_features', False) and self.config['encoder'] is not None:
++            return jax.lax.stop_gradient(self.network.select('actor_bc_flow_encoder')(observations))
++        return observations
++
+     def critic_loss(self, batch, grad_params, rng):
+         """Compute the FQL critic loss."""
+         rng, sample_rng = jax.random.split(rng)
+         next_actions = self.sample_actions(batch['next_observations'], seed=sample_rng)
+         next_actions = jnp.clip(next_actions, -1, 1)
+ 
+-        next_qs = self.network.select('target_critic')(batch['next_observations'], actions=next_actions)
++        next_qs = self.network.select('target_critic')(self.critic_inputs(batch['next_observations']),
++                                                       actions=next_actions)
+         if self.config['q_agg'] == 'min':
+             next_q = next_qs.min(axis=0)
+         else:
+@@ -33,7 +44,8 @@ class FQLAgent(flax.struct.PyTreeNode):
+ 
+         target_q = batch['rewards'] + self.config['discount'] * batch['masks'] * next_q
+ 
+-        q = self.network.select('critic')(batch['observations'], actions=batch['actions'], params=grad_params)
++        q = self.network.select('critic')(self.critic_inputs(batch['observations']), actions=batch['actions'],
++                                          params=grad_params)
+         critic_loss = jnp.square(q - target_q).mean()
+ 
+         return critic_loss, {
+@@ -67,7 +79,7 @@ class FQLAgent(flax.struct.PyTreeNode):
+ 
+         # Q loss.
+         actor_actions = jnp.clip(actor_actions, -1, 1)
+-        qs = self.network.select('critic')(batch['observations'], actions=actor_actions)
++        qs = self.network.select('critic')(self.critic_inputs(batch['observations']), actions=actor_actions)
+         q = jnp.mean(qs, axis=0)
+ 
+         q_loss = -q.mean()
+@@ -195,11 +207,18 @@ class FQLAgent(flax.struct.PyTreeNode):
+ 
+         # Define encoders.
+         encoders = dict()
++        critic_on_bc = config.get('critic_bc_features', False) and config['encoder'] is not None
+         if config['encoder'] is not None:
+             encoder_module = encoder_modules[config['encoder']]
+-            encoders['critic'] = encoder_module()
++            if not critic_on_bc:
++                encoders['critic'] = encoder_module()
+             encoders['actor_bc_flow'] = encoder_module()
+             encoders['actor_onestep_flow'] = encoder_module()
++        ex_critic_obs = ex_observations
++        if critic_on_bc:
++            # critic 은 BC encoder 출력을 받으므로 그 shape 의 예시 입력으로 초기화한다.
++            feat = jax.eval_shape(lambda: encoders['actor_bc_flow'].init_with_output(init_rng, ex_observations)[0])
++            ex_critic_obs = jnp.zeros(feat.shape, feat.dtype)
+ 
+         # Define networks.
+         critic_def = Value(
+@@ -222,8 +241,8 @@ class FQLAgent(flax.struct.PyTreeNode):
+         )
+ 
+         network_info = dict(
+-            critic=(critic_def, (ex_observations, ex_actions)),
+-            target_critic=(copy.deepcopy(critic_def), (ex_observations, ex_actions)),
++            critic=(critic_def, (ex_critic_obs, ex_actions)),
++            target_critic=(copy.deepcopy(critic_def), (ex_critic_obs, ex_actions)),
+             actor_bc_flow=(actor_bc_flow_def, (ex_observations, ex_actions, ex_times)),
+             actor_onestep_flow=(actor_onestep_flow_def, (ex_observations, ex_actions)),
+         )
+@@ -235,6 +254,8 @@ class FQLAgent(flax.struct.PyTreeNode):
+ 
+         network_def = ModuleDict(networks)
+         network_tx = optax.adam(learning_rate=config['lr'])
++        if config['grad_clip'] is not None:
++            network_tx = optax.chain(optax.clip_by_global_norm(config['grad_clip']), network_tx)
+         network_params = network_def.init(init_rng, **network_args)['params']
+         network = TrainState.create(network_def, network_params, tx=network_tx)
+ 
+@@ -265,6 +286,9 @@ def get_config():
+             flow_steps=10,  # Number of flow steps.
+             normalize_q_loss=False,  # Whether to normalize the Q loss.
+             encoder=ml_collections.config_dict.placeholder(str),  # Visual encoder name (None, 'impala_small', etc.).
++            grad_clip=ml_collections.config_dict.placeholder(float),  # Global gradient-norm clipping (None = off).
++            # True: critic 이 자기 encoder 대신 actor_bc_flow encoder 출력(stop-gradient)을 입력으로 쓴다.
++            critic_bc_features=False,
+         )
+     )
+     return config
+diff --git a/envs/env_utils.py b/envs/env_utils.py
+index 1544abb..28c50fa 100644
+--- a/envs/env_utils.py
++++ b/envs/env_utils.py
+@@ -88,13 +88,16 @@ class FrameStackWrapper(gymnasium.Wrapper):
+         return self.get_observation(), reward, terminated, truncated, info
+ 
+ 
+-def make_env_and_datasets(env_name, frame_stack=None, action_clip_eps=1e-5):
++def make_env_and_datasets(env_name, frame_stack=None, action_clip_eps=1e-5, dataset_dir=None):
+     """Make offline RL environment and datasets.
+ 
+     Args:
+         env_name: Name of the environment or dataset.
+         frame_stack: Number of frames to stack.
+         action_clip_eps: Epsilon for action clipping.
++        dataset_dir: (Optional) Directory holding `<dataset_name>.npz` and `<dataset_name>-val.npz`.
++            Without this, OGBench downloads the official dataset into ~/.ogbench/data, which silently
++            changes which data a run used. (ogbench 1.1.0 has no `dataset_path`, only `dataset_dir`.)
+ 
+     Returns:
+         A tuple of the environment, evaluation environment, training dataset, and validation dataset.
+@@ -102,7 +105,8 @@ def make_env_and_datasets(env_name, frame_stack=None, action_clip_eps=1e-5):
+ 
+     if 'singletask' in env_name:
+         # OGBench.
+-        env, train_dataset, val_dataset = ogbench.make_env_and_datasets(env_name)
++        ogbench_kwargs = {} if dataset_dir is None else dict(dataset_dir=dataset_dir)
++        env, train_dataset, val_dataset = ogbench.make_env_and_datasets(env_name, **ogbench_kwargs)
+         eval_env = ogbench.make_env_and_datasets(env_name, env_only=True)
+         env = EpisodeMonitor(env, filter_regexes=['.*privileged.*', '.*proprio.*'])
+         eval_env = EpisodeMonitor(eval_env, filter_regexes=['.*privileged.*', '.*proprio.*'])
+diff --git b/envs/lpwm_utils.py b/envs/lpwm_utils.py
+new file mode 100644
+index 0000000..d68556a
+--- /dev/null
++++ b/envs/lpwm_utils.py
+@@ -0,0 +1,188 @@
++"""LPWM 특징을 FQL 관측으로 쓰기 위한 환경/데이터셋 구성.
++
++impala_small CNN 이 이미지에서 표현을 배우는 자리를, 미리 학습해 얼려둔 LPWM
++인코더로 대체한다. 정책/가치망 입장에서는 그냥 벡터 관측이 된다.
++
++  오프라인 데이터 : fql_bridge/encode_dataset.py 가 미리 뽑아둔 특징 npz 를 읽는다.
++  평가 시점       : LPWMObservation 래퍼가 환경이 주는 이미지를 매 스텝 인코딩한다.
++
++주의:
++  * ogbench.make_env_and_datasets 는 env_name 에 'visual' 이 있으면 관측 dtype 을
++    uint8 로 강제한다. 우리 특징은 float32 라 그 경로를 쓰면 값이 깨진다.
++    그래서 load_dataset 을 dtype 지정해 직접 부른다.
++  * p_aug(random shift)는 이미지 전용이라 벡터 관측에는 적용되지 않는다
++    (utils/datasets.py 의 `len(arr.shape) == 4` 가드에서 조용히 통과됨).
++    None 으로 두어야 한다.
++"""
++import os
++import sys
++
++import gymnasium
++import numpy as np
++from gymnasium.spaces import Box
++from ogbench.relabel_utils import relabel_dataset
++from ogbench.utils import load_dataset
++
++from utils.datasets import Dataset
++
++LPWM_REPO = os.environ.get('LPWM_REPO', '/home/intern2/lpwm')
++
++N_SLOTS, ATTR, BG = 64, 10, 2
++FULL_DIM = N_SLOTS * ATTR + BG   # 642
++
++
++def aligned_topk(obs, k, n_stack):
++    """[..., n_stack*642] 프레임 스택 -> [..., n_stack*(k*10+2)].
++
++    마지막(현재) 프레임의 obj_on 상위 k개 슬롯을 한 번만 고르고, 스택의 모든 프레임에서
++    같은 슬롯을 가져온다. 슬롯은 8x8 패치에 고정돼 있으므로 벡터의 같은 자리가 시간축으로
++    같은 공간 영역을 가리키게 된다 (CNN 의 픽셀 정렬 채널 스택과 같은 구조).
++    """
++    x = obs.reshape(*obs.shape[:-1], n_stack, FULL_DIM)
++    P = x[..., :N_SLOTS * ATTR].reshape(*x.shape[:-1], N_SLOTS, ATTR)
++    bg = x[..., N_SLOTS * ATTR:]
++    idx = np.sort(np.argsort(-P[..., -1, :, 5], axis=-1)[..., :k], axis=-1)
++    sel = np.take_along_axis(P, idx[..., None, :, None], axis=-2)
++    out = np.concatenate([sel.reshape(*sel.shape[:-2], k * ATTR), bg], axis=-1)
++    return out.reshape(*obs.shape[:-1], n_stack * (k * ATTR + BG)).astype(np.float32)
++
++
++class AlignedTopKWrapper(gymnasium.ObservationWrapper):
++    """FrameStackWrapper 바깥에 씌워서 스택된 full-64 관측에 aligned_topk 를 적용한다."""
++
++    def __init__(self, env, k, n_stack):
++        super().__init__(env)
++        self.k, self.n_stack = k, n_stack
++        d = n_stack * (k * ATTR + BG)
++        self.observation_space = Box(low=-np.inf, high=np.inf, shape=(d,), dtype=np.float32)
++
++    def observation(self, obs):
++        return aligned_topk(obs, self.k, self.n_stack)
++
++
++def transform_particle_stack(obs, n_stack, align_k=None, attribute_mask=None):
++    """The same transform is installed on Dataset and live frame stacks."""
++    if align_k is not None:
++        obs = aligned_topk(obs, align_k, n_stack)
++    if attribute_mask is not None:
++        obs = attribute_mask(obs, n_stack=n_stack)
++    return obs
++
++
++class ParticleTransformWrapper(gymnasium.ObservationWrapper):
++    def __init__(self, env, transform, width):
++        super().__init__(env)
++        self.transform = transform
++        self.observation_space = Box(low=-np.inf, high=np.inf, shape=(width,), dtype=np.float32)
++
++    def observation(self, obs):
++        return self.transform(obs)
++
++
++def motion_norm_stats(dataset, attrs, n_stack, n=100000, seed=0, active_thresh=0.5):
++    """gated_norm 용 속성별 std. obs_transform(aligned_topk) 이 걸린 학습 데이터셋에서 계산한다.
++
++    gate g = obj_on_{f-1} * obj_on_f 가 active_thresh 보다 큰 (두 프레임 모두 켜진) 슬롯 쌍의
++    gated 차분으로 std 를 구한다 — 전체 슬롯으로 구하면 대부분이 g≈0 이라 std 가 과소 추정된다.
++    """
++    import jax.numpy as jnp
++    from utils.encoders import motion_features, split_particle_stack
++
++    idxs = np.random.default_rng(seed).integers(0, dataset.size, n)
++    obs = dataset.sample(n, idxs=idxs)['observations']
++    P, _ = split_particle_stack(obs, n_stack, ATTR, BG)
++    d, _ = motion_features(jnp.asarray(P), attrs, gate=True)
++    d = np.asarray(d)
++    on = np.clip(P[..., 5], 0, 1)
++    g = on[:, 1:] * on[:, :-1]
++    sel = d[g > active_thresh]                                  # [n_pairs, len(attrs)]
++    return sel.std(0), sel.mean(0), int(len(sel))
++
++
++class LPWMObservation(gymnasium.ObservationWrapper):
++    """환경이 주는 (64,64,3) uint8 이미지를 LPWM 특징 벡터로 바꾼다."""
++
++    def __init__(self, env, encoder):
++        super().__init__(env)
++        self.encoder = encoder
++        d = encoder.feat_dim
++        self.observation_space = Box(low=-np.inf, high=np.inf, shape=(d,), dtype=np.float32)
++
++    def observation(self, obs):
++        return self.encoder.encode_single(obs)
++
++
++def _load_encoder(ckpt, config=None, device='cuda', top_k=None, select_by='obj_on'):
++    if LPWM_REPO not in sys.path:
++        sys.path.insert(0, os.path.join(LPWM_REPO, 'fql_bridge'))
++    from lpwm_encoder import LPWMEncoder
++
++    # feat_dim 은 LPWMEncoder 가 top_k 에 맞춰 직접 계산한다.
++    # select_by 는 오프라인 데이터셋(encode_dataset.py/derive_topk_v2.py로 미리 뽑은 npz)과
++    # 반드시 같은 값으로 맞춰야 한다 -- 안 그러면 학습/평가 관측 분포가 어긋난다.
++    return LPWMEncoder(ckpt, config, device=device, top_k=top_k, select_by=select_by)
++
++
++def _env_and_dataset_names(env_name):
++    """ogbench.make_env_and_datasets 와 동일한 규칙으로 env id / dataset 이름을 만든다."""
++    splits = env_name.split('-')
++    assert 'singletask' in splits, f'single-task 이름이어야 한다: {env_name}'
++    pos = splits.index('singletask')
++    env_id = '-'.join(splits[: pos - 1] + splits[pos:])     # 데이터셋 타입 제거
++    ds_name = '-'.join(splits[:pos] + splits[-1:])          # 'singletask', 'task\d' 제거
++    return env_id, ds_name
++
++
++def make_lpwm_env_and_datasets(env_name, feat_dir, ckpt, config=None, frame_stack=None, top_k=None,
++                               select_by='obj_on', action_clip_eps=1e-5, device='cuda', align=False,
++                               attribute_mask=None):
++    # align=True: feat_dir 는 full-64(642차원) 특징이어야 하고, top-K 선택은 프레임을 쌓은 뒤
++    # aligned_topk 로 한다 (데이터셋 쪽은 main.py 가 Dataset.obs_transform 으로 같은 함수를 건다).
++    env_id, ds_name = _env_and_dataset_names(env_name)
++    if align:
++        assert frame_stack is not None and top_k is not None and select_by == 'obj_on'
++    encoder = _load_encoder(ckpt, config, device=device, top_k=None if align else top_k, select_by=select_by)
++
++    from envs.env_utils import EpisodeMonitor, FrameStackWrapper
++
++    env = gymnasium.make(env_id)
++    eval_env = gymnasium.make(env_id)
++    env = EpisodeMonitor(LPWMObservation(env, encoder), filter_regexes=['.*privileged.*', '.*proprio.*'])
++    eval_env = EpisodeMonitor(LPWMObservation(eval_env, encoder), filter_regexes=['.*privileged.*', '.*proprio.*'])
++
++    # 보상 라벨링용 환경 (single-task 모드여야 하고, 이미지 관측이 필요 없다)
++    reward_env = gymnasium.make(env_id)
++    datasets = []
++    for name in [f'{ds_name}.npz', f'{ds_name}-val.npz']:
++        path = os.path.join(feat_dir, name)
++        d = load_dataset(path, ob_dtype=np.float32, action_dtype=np.float32, add_info=True)
++        if align:
++            assert d['observations'].shape[1] == FULL_DIM, f'align 에는 full-64 특징이 필요: {d["observations"].shape}'
++        relabel_dataset(env_id, reward_env, d)      # qpos 로 reward/mask 계산
++        for k in ['qpos', 'qvel', 'button_states']:
++            d.pop(k, None)
++        datasets.append(Dataset.create(**d))
++    reward_env.close()
++    train_dataset, val_dataset = datasets
++
++    if frame_stack is not None:
++        env = FrameStackWrapper(env, frame_stack)
++        eval_env = FrameStackWrapper(eval_env, frame_stack)
++    if align or attribute_mask is not None:
++        from functools import partial
++        n_stack = frame_stack or 1
++        transform = partial(transform_particle_stack, n_stack=n_stack,
++                            align_k=top_k if align else None, attribute_mask=attribute_mask)
++        width = n_stack * ((top_k if top_k is not None else N_SLOTS) * ATTR + BG)
++        env = ParticleTransformWrapper(env, transform, width)
++        eval_env = ParticleTransformWrapper(eval_env, transform, width)
++    env.reset()
++    eval_env.reset()
++
++    if action_clip_eps is not None:
++        train_dataset = train_dataset.copy(
++            add_or_replace=dict(actions=np.clip(train_dataset['actions'], -1 + action_clip_eps, 1 - action_clip_eps)))
++        val_dataset = val_dataset.copy(
++            add_or_replace=dict(actions=np.clip(val_dataset['actions'], -1 + action_clip_eps, 1 - action_clip_eps)))
++
++    return env, eval_env, train_dataset, val_dataset
+diff --git a/main.py b/main.py
+index 35aba2e..78256c9 100644
+--- a/main.py
++++ b/main.py
+@@ -4,6 +4,7 @@ import platform
+ import json
+ import random
+ import time
++from functools import partial
+ 
+ import jax
+ import numpy as np
+@@ -25,6 +26,7 @@ flags.DEFINE_string('run_group', 'Debug', 'Run group.')
+ flags.DEFINE_integer('seed', 0, 'Random seed.')
+ flags.DEFINE_string('env_name', 'cube-double-play-singletask-v0', 'Environment (dataset) name.')
+ flags.DEFINE_string('save_dir', 'exp/', 'Save directory.')
++flags.DEFINE_string('dataset_dir', None, 'Directory holding the dataset npz (otherwise OGBench downloads it).')
+ flags.DEFINE_string('restore_path', None, 'Restore path.')
+ flags.DEFINE_integer('restore_epoch', None, 'Restore epoch.')
+ 
+@@ -38,11 +40,36 @@ flags.DEFINE_integer('save_interval', 1000000, 'Saving interval.')
+ flags.DEFINE_integer('eval_episodes', 50, 'Number of evaluation episodes.')
+ flags.DEFINE_integer('video_episodes', 0, 'Number of video episodes for each task.')
+ flags.DEFINE_integer('video_frame_skip', 3, 'Frame skip for videos.')
++flags.DEFINE_integer('eval_seed', None, 'Fixed, paired environment/action seeds for evaluation.')
++flags.DEFINE_bool('eval_at_start', False, 'Evaluate at step 1 (off for paper runs).')
++flags.DEFINE_bool('eval_seed_per_checkpoint', True,
++                  'If True, checkpoint at step i uses episode seeds eval_seed + (i // eval_interval) * 1000 + j: the same episodes '
++                  'for every method/seed at a given step, different episodes across steps.')
++flags.DEFINE_integer('diagnostic_seed', None, 'Fixed validation sample and action probes; None disables diagnostics.')
+ 
+ flags.DEFINE_float('p_aug', None, 'Probability of applying image augmentation.')
+ flags.DEFINE_integer('frame_stack', None, 'Number of frames to stack.')
+ flags.DEFINE_integer('balanced_sampling', 0, 'Whether to use balanced sampling for online fine-tuning.')
+ 
++# LPWM (Latent Particle World Model) 인코더를 시각 관측 표현으로 쓰는 경로.
++# 두 플래그가 모두 주어지면 impala_small 대신 얼려둔 LPWM 특징을 관측으로 쓴다.
++flags.DEFINE_string('lpwm_ckpt', None, 'LPWM checkpoint path (.pth).')
++flags.DEFINE_string('lpwm_feats', None, 'Directory of precomputed LPWM feature datasets.')
++flags.DEFINE_string('lpwm_config', None, 'LPWM hparams.json (default: <run>/hparams.json).')
++flags.DEFINE_integer('lpwm_top_k', None, 'Keep only the top-K particles (default: all 64).')
++flags.DEFINE_enum('lpwm_mask', 'none', ['none', 'learned_constant'],
++                  'Apply the same learned particle attribute mask to raw offline and live observations.')
++flags.DEFINE_bool('lpwm_align', False, 'Select top-K slots once per frame stack (by the current frame) '
++                  'and gather the same slots from every stacked frame. --lpwm_feats must be full-64.')
++flags.DEFINE_string('lpwm_select_by', 'obj_on', "top-K selection rule: 'obj_on' or 'variance' "
++                    "(must match how --lpwm_feats was derived, e.g. via derive_topk_v2.py).")
++flags.DEFINE_enum('lpwm_motion', 'raw', ['raw', 'gated', 'gated_norm'],
++                  'particle_attn_motion only: slot-difference variant (gated = obj_on_{f-1}*obj_on_f gate, '
++                  'gated_norm = gated / per-attribute std from the training set).')
++flags.DEFINE_bool('lpwm_motion_appearance', False,
++                  'particle_attn_motion only: also add appearance-feature differences (ablation). '
++                  'Default uses x, y, scale, depth differences + delta obj_on.')
++
+ config_flags.DEFINE_config_file('agent', 'agents/fql.py', lock_config=False)
+ 
+ 
+@@ -59,7 +86,31 @@ def main(_):
+ 
+     # Make environment and datasets.
+     config = FLAGS.agent
+-    env, eval_env, train_dataset, val_dataset = make_env_and_datasets(FLAGS.env_name, frame_stack=FLAGS.frame_stack)
++    attribute_mask = None
++    if FLAGS.lpwm_mask != 'none':
++        assert FLAGS.lpwm_ckpt is not None, 'Particle masking requires an LPWM checkpoint.'
++        from utils.particle_masking import ParticleAttributeMask
++        attribute_mask = ParticleAttributeMask.from_checkpoint(FLAGS.lpwm_ckpt)
++        with open(os.path.join(FLAGS.save_dir, 'particle_mask.json'), 'w') as f:
++            from dataclasses import asdict
++            json.dump(asdict(attribute_mask), f, indent=2)
++    if FLAGS.lpwm_ckpt is not None:
++        assert FLAGS.lpwm_feats is not None, '--lpwm_feats 도 함께 지정해야 한다.'
++        assert FLAGS.p_aug is None, 'p_aug 는 이미지 전용이라 LPWM 벡터 관측에는 적용되지 않는다.'
++        assert config['encoder'] in (None, 'particle_set', 'particle_attn', 'particle_attn_motion'), \
++            'LPWM 을 쓸 때 agent.encoder 는 비워두거나 particle_set/particle_attn(_motion) 이어야 한다 (이미지 인코더는 쓸 수 없음).'
++        # 슬롯 차분은 세 프레임이 같은 원래 슬롯을 가리킬 때만 의미가 있다.
++        assert config['encoder'] != 'particle_attn_motion' or FLAGS.lpwm_align, \
++            'particle_attn_motion 은 --lpwm_align (full-64 특징 + aligned_topk) 과 함께 써야 한다.'
++        from envs.lpwm_utils import make_lpwm_env_and_datasets
++
++        env, eval_env, train_dataset, val_dataset = make_lpwm_env_and_datasets(
++            FLAGS.env_name, FLAGS.lpwm_feats, FLAGS.lpwm_ckpt,
++            config=FLAGS.lpwm_config, frame_stack=FLAGS.frame_stack, top_k=FLAGS.lpwm_top_k,
++            select_by=FLAGS.lpwm_select_by, align=FLAGS.lpwm_align, attribute_mask=attribute_mask)
++    else:
++        env, eval_env, train_dataset, val_dataset = make_env_and_datasets(
++            FLAGS.env_name, frame_stack=FLAGS.frame_stack, dataset_dir=FLAGS.dataset_dir)
+     if FLAGS.video_episodes > 0:
+         assert 'singletask' in FLAGS.env_name, 'Rendering is currently only supported for OGBench environments.'
+     if FLAGS.online_steps > 0:
+@@ -86,9 +137,33 @@ def main(_):
+         if dataset is not None:
+             dataset.p_aug = FLAGS.p_aug
+             dataset.frame_stack = FLAGS.frame_stack
++            if FLAGS.lpwm_align or attribute_mask is not None:
++                from envs.lpwm_utils import transform_particle_stack
++                dataset.obs_transform = partial(
++                    transform_particle_stack, n_stack=FLAGS.frame_stack or 1,
++                    align_k=FLAGS.lpwm_top_k if FLAGS.lpwm_align else None, attribute_mask=attribute_mask)
+             if config['agent_name'] == 'rebrac':
+                 dataset.return_next_actions = True
+ 
++    if config['encoder'] == 'particle_attn_motion':
++        # motion 변형은 encoder 필드로 정해지므로, 같은 이름의 등록 항목을 플래그대로 채운 partial 로 바꾼다.
++        from utils.encoders import APPEARANCE_ATTRS, EXPLICIT_ATTRS, ParticleAttnEncoder, encoder_modules
++
++        attrs = EXPLICIT_ATTRS + (APPEARANCE_ATTRS if FLAGS.lpwm_motion_appearance else ())
++        motion_std = None
++        if FLAGS.lpwm_motion == 'gated_norm':
++            from envs.lpwm_utils import motion_norm_stats
++
++            std, mean, n_pairs = motion_norm_stats(train_dataset, attrs, FLAGS.frame_stack)
++            motion_std = tuple(float(s) for s in std)
++            with open(os.path.join(FLAGS.save_dir, 'motion_stats.json'), 'w') as f:
++                json.dump(dict(attrs=list(attrs), std=list(motion_std), mean=[float(m) for m in mean],
++                               n_pairs=n_pairs), f)
++            print(f'motion gated_norm std {np.round(std, 5).tolist()} (n_pairs={n_pairs})')
++        encoder_modules['particle_attn_motion'] = partial(
++            ParticleAttnEncoder, use_motion=True, motion_attrs=attrs,
++            motion_gate=FLAGS.lpwm_motion in ('gated', 'gated_norm'), motion_std=motion_std)
++
+     # Create agent.
+     example_batch = train_dataset.sample(1)
+ 
+@@ -107,6 +182,14 @@ def main(_):
+     # Train agent.
+     train_logger = CsvLogger(os.path.join(FLAGS.save_dir, 'train.csv'))
+     eval_logger = CsvLogger(os.path.join(FLAGS.save_dir, 'eval.csv'))
++    diagnostic_logger = None
++    diagnostic_batch = None
++    if FLAGS.diagnostic_seed is not None:
++        if config['agent_name'] != 'fql' or val_dataset is None:
++            raise ValueError('Fixed critic diagnostics require FQL and a validation dataset.')
++        from utils.critic_diagnostics import make_fixed_diagnostic_batch, critic_diagnostics
++        diagnostic_batch = make_fixed_diagnostic_batch(val_dataset, batch_size=256, seed=FLAGS.diagnostic_seed)
++        diagnostic_logger = CsvLogger(os.path.join(FLAGS.save_dir, 'diagnostics.csv'))
+     first_time = time.time()
+     last_time = time.time()
+ 
+@@ -185,11 +268,24 @@ def main(_):
+             train_metrics['time/total_time'] = time.time() - first_time
+             train_metrics.update(expl_metrics)
+             last_time = time.time()
++            if FLAGS.diagnostic_seed is not None:
++                invalid = [k for k, value in train_metrics.items() if not np.isfinite(np.asarray(value)).all()]
++                if invalid:
++                    raise FloatingPointError(f'Nonfinite training/validation metrics at step {i}: {invalid}')
+             wandb.log(train_metrics, step=i)
+             train_logger.log(train_metrics, step=i)
++            if diagnostic_logger is not None:
++                diagnostic_logger.log(critic_diagnostics(agent, diagnostic_batch, seed=FLAGS.diagnostic_seed), step=i)
++
++        # Save agent before the (long) evaluation so a crash during evaluation never loses the checkpoint.
++        if i % FLAGS.save_interval == 0:
++            save_agent(agent, FLAGS.save_dir, i)
+ 
+         # Evaluate agent.
+-        if FLAGS.eval_interval != 0 and (i == 1 or i % FLAGS.eval_interval == 0):
++        if FLAGS.eval_interval != 0 and ((i == 1 and FLAGS.eval_at_start) or i % FLAGS.eval_interval == 0):
++            step_eval_seed = FLAGS.eval_seed
++            if FLAGS.eval_seed is not None and FLAGS.eval_seed_per_checkpoint:
++                step_eval_seed = FLAGS.eval_seed + (i // FLAGS.eval_interval) * 1000
+             renders = []
+             eval_metrics = {}
+             eval_info, trajs, cur_renders = evaluate(
+@@ -199,6 +295,7 @@ def main(_):
+                 num_eval_episodes=FLAGS.eval_episodes,
+                 num_video_episodes=FLAGS.video_episodes,
+                 video_frame_skip=FLAGS.video_frame_skip,
++                eval_seed=step_eval_seed,
+             )
+             renders.extend(cur_renders)
+             for k, v in eval_info.items():
+@@ -207,16 +304,23 @@ def main(_):
+             if FLAGS.video_episodes > 0:
+                 video = get_wandb_video(renders=renders)
+                 eval_metrics['video'] = video
+-
++                # wandb 를 끄고 돌리는 경우가 많아 렌더 결과를 디스크에도 남긴다.
++                try:
++                    import imageio
++                    for vi, r in enumerate(renders):
++                        imageio.mimsave(os.path.join(FLAGS.save_dir, f'eval_{i}_ep{vi}.mp4'),
++                                        list(r), fps=20)
++                except Exception as e:
++                    print(f'[video] 저장 실패: {type(e).__name__}: {e}', flush=True)
++
++            eval_metrics['evaluation/episode_seed_base'] = -1 if step_eval_seed is None else step_eval_seed
+             wandb.log(eval_metrics, step=i)
+             eval_logger.log(eval_metrics, step=i)
+ 
+-        # Save agent.
+-        if i % FLAGS.save_interval == 0:
+-            save_agent(agent, FLAGS.save_dir, i)
+-
+     train_logger.close()
+     eval_logger.close()
++    if diagnostic_logger is not None:
++        diagnostic_logger.close()
+ 
+ 
+ if __name__ == '__main__':
+diff --git b/utils/critic_diagnostics.py b/utils/critic_diagnostics.py
+new file mode 100644
+index 0000000..488b50a
+--- /dev/null
++++ b/utils/critic_diagnostics.py
+@@ -0,0 +1,121 @@
++"""Fixed held-out diagnostics; these functions never update the agent or training RNG.
++
++Q statistics use the ensemble mean, as does FQL's actor objective. Low mean Q is
++not evidence of a constant critic: inspect spread across states at a fixed zero
++action, differences between actions at each state, and action gradients together.
++"""
++
++import jax
++import jax.numpy as jnp
++import numpy as np
++
++
++MAX_DIAGNOSTIC_BATCH_SIZE = 256
++
++
++def make_fixed_diagnostic_batch(dataset, batch_size=256, seed=0):
++    """Take a reproducible uniform subset without consuming global NumPy RNG.
++
++    Call once on the validation Dataset after configuring frame stacking and
++    observation transforms. This applies Dataset.sample's episode-aware frame
++    stacking and observation transform, without random image augmentation.
++    Plain array dictionaries are also accepted. Sparse reward classes may be
++    absent, which is why the returned diagnostic metrics include class counts.
++    """
++    if not 1 <= batch_size <= MAX_DIAGNOSTIC_BATCH_SIZE:
++        raise ValueError(f'batch_size must be between 1 and {MAX_DIAGNOSTIC_BATCH_SIZE}')
++    size = getattr(dataset, 'size', len(dataset['actions']))
++    if size < 1:
++        raise ValueError('The diagnostic dataset is empty')
++    idxs = np.random.default_rng(seed).choice(size, size=min(batch_size, size), replace=False)
++    sampled = {key: dataset[key][idxs] for key in ('observations', 'actions', 'rewards')}
++    frame_stack = getattr(dataset, 'frame_stack', None)
++    if frame_stack is not None:
++        initial_locs = dataset.initial_locs
++        initial_state_idxs = initial_locs[np.searchsorted(initial_locs, idxs, side='right') - 1]
++        sampled['observations'] = np.concatenate(
++            [dataset['observations'][np.maximum(idxs - i, initial_state_idxs)]
++             for i in reversed(range(frame_stack))], axis=-1
++        )
++    obs_transform = getattr(dataset, 'obs_transform', None)
++    if obs_transform is not None:
++        sampled['observations'] = obs_transform(sampled['observations'])
++    return {key: np.array(sampled[key], copy=True) for key in ('observations', 'actions', 'rewards')}
++
++
++@jax.jit
++def _diagnostic_arrays(agent, observations, actions, rewards, key):
++    shuffle_key, random_key, policy_key = jax.random.split(key, 3)
++    critic_observations = agent.critic_inputs(observations)
++
++    def ensemble_mean_q(candidate_actions):
++        qs = agent.network.select('critic')(critic_observations, actions=candidate_actions)
++        return qs.mean(axis=0)
++
++    def q_sum_with_values(candidate_actions):
++        qs = ensemble_mean_q(candidate_actions)
++        return qs.sum(), qs
++
++    # FQL encoders and heads operate independently on each batch row. A gradient
++    # of the sum therefore gives per-row d(ensemble-mean Q)/da, without a 1/B
++    # scaling factor and without constructing a full batch Jacobian.
++    (_, q_data), grad_data = jax.value_and_grad(q_sum_with_values, has_aux=True)(actions)
++    shuffled_actions = jax.random.permutation(shuffle_key, actions, axis=0)
++    random_actions = jax.random.uniform(random_key, actions.shape, minval=-1.0, maxval=1.0)
++    policy_actions = jnp.clip(agent.sample_actions(observations, seed=policy_key), -1.0, 1.0)
++    q_shuffled = ensemble_mean_q(shuffled_actions)
++    q_random = ensemble_mean_q(random_actions)
++    (_, q_policy), grad_policy = jax.value_and_grad(q_sum_with_values, has_aux=True)(policy_actions)
++    q_zero_action = ensemble_mean_q(jnp.zeros_like(actions))
++    action_values = jnp.stack((q_data, q_shuffled, q_random, q_policy), axis=0)
++    q_quantiles = jnp.quantile(q_data, jnp.array([0.05, 0.5, 0.95]))
++    metrics = {
++        'batch_count': jnp.asarray(actions.shape[0], dtype=jnp.float32),
++        'q_data_mean': q_data.mean(),
++        'q_data_std': q_data.std(),
++        'q_data_p05': q_quantiles[0],
++        'q_data_p50': q_quantiles[1],
++        'q_data_p95': q_quantiles[2],
++        # A fixed action isolates dependence on state, unlike q_data_std.
++        'q_zero_action_mean': q_zero_action.mean(),
++        'q_zero_action_std': q_zero_action.std(),
++        'within_state_action_q_std_mean': action_values.std(axis=0).mean(),
++        'within_state_action_q_range_mean': jnp.ptp(action_values, axis=0).mean(),
++        'action_grad_norm_data_mean': jnp.linalg.norm(grad_data, axis=-1).mean(),
++        'action_grad_norm_policy_mean': jnp.linalg.norm(grad_policy, axis=-1).mean(),
++    }
++    for name, candidate_q in (('shuffled', q_shuffled), ('random', q_random), ('policy', q_policy)):
++        delta = candidate_q - q_data
++        metrics[f'q_{name}_mean'] = candidate_q.mean()
++        metrics[f'q_{name}_minus_data_mean'] = delta.mean()
++        metrics[f'q_{name}_minus_data_abs_mean'] = jnp.abs(delta).mean()
++    for name, reward in (('minus2', -2), ('minus1', -1), ('zero', 0)):
++        matches = rewards == reward
++        count = matches.sum()
++        metrics[f'reward_{name}_count'] = count.astype(jnp.float32)
++        metrics[f'reward_{name}_q_mean'] = jnp.where(
++            count > 0, jnp.where(matches, q_data, 0).sum() / jnp.maximum(count, 1), jnp.nan
++        )
++    return metrics
++
++
++def critic_diagnostics(agent, batch, seed=0):
++    """Return scalar floats for an unchanged FQLAgent and fixed validation batch.
++
++    Supports the ordinary critic encoder and critic_bc_features=True through
++    agent.critic_inputs. Both data and policy gradients are with respect to the
++    critic's action input, not policy parameters. Random actions are uniform in
++    FQL's [-1, 1] bounds; shuffling preserves the empirical action distribution.
++    Policy noise and action alternatives repeat for a given seed and batch.
++    Reward-class Q means are NaN when count=0, rather than reporting a fake zero.
++    These metrics describe sensitivity, not Q accuracy or policy success.
++    """
++    observations = jnp.asarray(batch['observations'])
++    actions = jnp.asarray(batch['actions'], dtype=jnp.float32)
++    rewards = jnp.asarray(batch['rewards']).reshape(-1)
++    if actions.ndim != 2 or not 1 <= actions.shape[0] <= MAX_DIAGNOSTIC_BATCH_SIZE:
++        raise ValueError(f'actions must have shape (B, action_dim), with 1 <= B <= {MAX_DIAGNOSTIC_BATCH_SIZE}')
++    if observations.shape[0] != actions.shape[0] or rewards.shape[0] != actions.shape[0]:
++        raise ValueError('observations, actions and rewards must have the same batch size')
++    metrics = _diagnostic_arrays(agent, observations, actions, rewards, jax.random.PRNGKey(seed))
++    return {name: float(value) for name, value in jax.device_get(metrics).items()}
+diff --git a/utils/datasets.py b/utils/datasets.py
+index 3518229..361a062 100644
+--- a/utils/datasets.py
++++ b/utils/datasets.py
+@@ -54,6 +54,7 @@ class Dataset(FrozenDict):
+         self.frame_stack = None  # Number of frames to stack; set outside the class.
+         self.p_aug = None  # Image augmentation probability; set outside the class.
+         self.return_next_actions = False  # Whether to additionally return next actions; set outside the class.
++        self.obs_transform = None  # Applied to stacked observations after frame stacking; set outside the class.
+ 
+         # Compute terminal and initial locations.
+         self.terminal_locs = np.nonzero(self['terminals'] > 0)[0]
+@@ -83,6 +84,9 @@ class Dataset(FrozenDict):
+ 
+             batch['observations'] = jax.tree_util.tree_map(lambda *args: np.concatenate(args, axis=-1), *obs)
+             batch['next_observations'] = jax.tree_util.tree_map(lambda *args: np.concatenate(args, axis=-1), *next_obs)
++        if self.obs_transform is not None:
++            batch['observations'] = self.obs_transform(batch['observations'])
++            batch['next_observations'] = self.obs_transform(batch['next_observations'])
+         if self.p_aug is not None:
+             # Apply random-crop image augmentation.
+             if np.random.rand() < self.p_aug:
+diff --git a/utils/encoders.py b/utils/encoders.py
+index 7715705..652b82d 100644
+--- a/utils/encoders.py
++++ b/utils/encoders.py
+@@ -1,5 +1,5 @@
+ import functools
+-from typing import Sequence
++from typing import Optional, Sequence
+ 
+ import flax.linen as nn
+ import jax.numpy as jnp
+@@ -100,7 +100,184 @@ class ImpalaEncoder(nn.Module):
+         return out
+ 
+ 
++class ParticleSetEncoder(nn.Module):
++    """LPWM particle 관측용 집합(set) 인코더.
++
++    입력: [..., n_stack * (K*attr_dim + bg_dim)] (프레임별 top-K particle + bg 를 이어붙인 것).
++    (프레임, particle) 쌍마다 같은 MLP 를 통과시킨 뒤 프레임별로 obj_on 가중 평균을 내므로,
++    프레임 안에서는 particle 순서와 무관하고 출력 크기도 K 와 무관하다.
++    obj_on≈0 인 빈 슬롯은 가중 평균에 거의 기여하지 않는다.
++    """
++
++    n_stack: int = 3
++    attr_dim: int = 10
++    bg_dim: int = 2
++    obj_on_idx: int = 5
++    token_hidden_dims: Sequence[int] = (256, 256)
++    mlp_hidden_dims: Sequence[int] = (512,)
++    layer_norm: bool = False
++
++    @nn.compact
++    def __call__(self, x, train=True, cond_var=None):
++        lead = x.shape[:-1]
++        frame_dim = x.shape[-1] // self.n_stack
++        assert frame_dim * self.n_stack == x.shape[-1]
++        k = (frame_dim - self.bg_dim) // self.attr_dim
++        assert k * self.attr_dim + self.bg_dim == frame_dim
++        x = x.reshape(*lead, self.n_stack, frame_dim)
++        particles = x[..., : k * self.attr_dim].reshape(*lead, self.n_stack, k, self.attr_dim)
++        bg = x[..., k * self.attr_dim:]
++
++        frame_id = jnp.broadcast_to(jnp.eye(self.n_stack)[:, None, :], (*lead, self.n_stack, k, self.n_stack))
++        tokens = jnp.concatenate([particles, frame_id], axis=-1)
++        h = MLP(self.token_hidden_dims, activate_final=True, layer_norm=self.layer_norm)(tokens)
++
++        w = jnp.clip(particles[..., self.obj_on_idx:self.obj_on_idx + 1], 0.0, 1.0)
++        w_sum = w.sum(axis=-2)
++        pooled = (w * h).sum(axis=-2) / (w_sum + 1e-6)
++        frame_feat = jnp.concatenate([pooled, w_sum, bg], axis=-1)
++        out = frame_feat.reshape(*lead, -1)
++        return MLP(self.mlp_hidden_dims, activate_final=True, layer_norm=self.layer_norm)(out)
++
++
++class _ObjOnAttention(nn.Module):
++    """멀티헤드 attention. key 마다 bias(=beta*log obj_on)를 logit 에 더한다."""
++
++    dim: int
++    num_heads: int
++
++    @nn.compact
++    def __call__(self, xq, xkv, key_bias):
++        h, dh = self.num_heads, self.dim // self.num_heads
++        q = nn.Dense(self.dim)(xq).reshape(*xq.shape[:-1], h, dh)
++        k = nn.Dense(self.dim)(xkv).reshape(*xkv.shape[:-1], h, dh)
++        v = nn.Dense(self.dim)(xkv).reshape(*xkv.shape[:-1], h, dh)
++        logits = jnp.einsum('...qhd,...khd->...hqk', q, k) / jnp.sqrt(dh)
++        logits = logits + key_bias[..., None, None, :]
++        w = nn.softmax(logits, axis=-1)
++        out = jnp.einsum('...hqk,...khd->...qhd', w, v).reshape(*xq.shape[:-1], self.dim)
++        return nn.Dense(self.dim)(out)
++
++
++def split_particle_stack(x, n_stack, attr_dim, bg_dim):
++    """[..., n_stack*(K*attr_dim+bg_dim)] -> particles [..., n_stack, K, attr_dim], bg [..., n_stack, bg_dim]."""
++    lead = x.shape[:-1]
++    frame_dim = x.shape[-1] // n_stack
++    assert frame_dim * n_stack == x.shape[-1]
++    k = (frame_dim - bg_dim) // attr_dim
++    assert k * attr_dim + bg_dim == frame_dim
++    x = x.reshape(*lead, n_stack, frame_dim)
++    particles = x[..., : k * attr_dim].reshape(*lead, n_stack, k, attr_dim)
++    return particles, x[..., k * attr_dim:]
++
++
++def particle_motion(particles):
++    """연속 프레임의 같은 슬롯끼리 뺀 차분 [..., n_stack-1, K, attr_dim].
++
++    슬롯 i 가 모든 프레임에서 같은 원래 슬롯이어야 의미가 있으므로 aligned_topk(--lpwm_align)
++    로 만든 관측에만 쓴다. 액션이나 LPWM context 는 쓰지 않고 관측 particle 만으로 계산한다.
++    """
++    return particles[..., 1:, :, :] - particles[..., :-1, :, :]
++
++
++EXPLICIT_ATTRS = (0, 1, 2, 3, 4)       # x, y, scale x, scale y, depth
++APPEARANCE_ATTRS = (6, 7, 8, 9)        # LPWM 시각 특징 4차원
++
++
++def motion_features(particles, attrs=EXPLICIT_ATTRS, gate=False, std=None, obj_on_idx=5):
++    """particle_attn_motion 이 토큰에 붙이는 motion 특징 (probe 도 이 함수를 그대로 쓴다).
++
++    반환: (d [..., n_stack-1, K, len(attrs)], d_obj_on [..., n_stack-1, K, 1])
++      d        : 고른 속성의 슬롯 차분. gate=True 면 g = obj_on_{f-1} * obj_on_f 를 곱해 두 프레임 모두
++                 켜진 슬롯만 남긴다 (꺼진 슬롯의 학습 안 된 값이 on/off 전환 때 만드는 큰 차분 억제).
++                 std 가 주어지면 속성별로 나눈다 (평균은 빼지 않아 '움직임 없음 = 0' 유지).
++      d_obj_on : obj_on 차분 그대로 (gate·정규화 없음) — on/off 전환 자체를 따로 알려준다.
++    """
++    d_all = particle_motion(particles)
++    d = d_all[..., list(attrs)]
++    if gate:
++        on = jnp.clip(particles[..., obj_on_idx], 0.0, 1.0)
++        d = d * (on[..., 1:, :] * on[..., :-1, :])[..., None]
++    if std is not None:
++        d = d / jnp.asarray(std, dtype=d.dtype)
++    return d, d_all[..., obj_on_idx:obj_on_idx + 1]
++
++
++class ParticleAttnEncoder(nn.Module):
++    """LPWM particle 관측용 attention 인코더.
++
++    (프레임, particle) 토큰 + 프레임별 bg 토큰에 프레임 임베딩을 더하고, 프레임을 가로지르는
++    self-attention 후 학습되는 질의 토큰들이 cross-attention 으로 요약한다.
++    슬롯 번호를 쓰지 않아 프레임 내 particle 순서와 무관하고, attention logit 에
++    beta*log(obj_on) 을 더해 obj_on=0 토큰은 어떤 질의에서도 참조되지 않는다.
++
++    use_motion=True (`particle_attn_motion`): particle 토큰에 직전 프레임 대비 같은 슬롯의 motion_features
++    (속성 차분 d, obj_on 차분)와 유효 플래그를 붙인다 — 첫 프레임은 [p0, 0, 0, 0], 이후는 [p_f, d, d_obj_on, 1].
++    raw / gated / gated_norm 과 appearance 포함 여부는 motion_gate·motion_std·motion_attrs 로 정하며
++    main.py 의 --lpwm_motion, --lpwm_motion_appearance 가 채운다.
++    False 이면 파라미터 구조와 출력이 기존과 같다.
++    """
++
++    n_stack: int = 3
++    attr_dim: int = 10
++    bg_dim: int = 2
++    obj_on_idx: int = 5
++    dim: int = 128
++    num_heads: int = 4
++    num_layers: int = 2
++    num_queries: int = 4
++    mlp_hidden_dims: Sequence[int] = (512,)
++    use_motion: bool = False
++    motion_attrs: Sequence[int] = EXPLICIT_ATTRS
++    motion_gate: bool = False
++    motion_std: Optional[Sequence[float]] = None
++
++    @nn.compact
++    def __call__(self, x, train=True, cond_var=None):
++        lead = x.shape[:-1]
++        particles, bg = split_particle_stack(x, self.n_stack, self.attr_dim, self.bg_dim)
++        k = particles.shape[-2]
++
++        eye = jnp.eye(self.n_stack)
++        p_feat = particles
++        if self.use_motion:
++            d, d_on = motion_features(particles, self.motion_attrs, self.motion_gate, self.motion_std,
++                                      self.obj_on_idx)                         # [..., n_stack-1, K, *]
++            m = jnp.concatenate([d, d_on], -1)
++            m = jnp.concatenate([jnp.zeros_like(m[..., :1, :, :]), m], axis=-3)
++            valid = jnp.broadcast_to((jnp.arange(self.n_stack) > 0)[:, None, None].astype(particles.dtype),
++                                     (*lead, self.n_stack, k, 1))
++            p_feat = jnp.concatenate([particles, m, valid], -1)              # attr + len(attrs) + 1 + 1
++        p_in = jnp.concatenate([p_feat, jnp.broadcast_to(eye[:, None, :], (*lead, self.n_stack, k, self.n_stack))], -1)
++        b_in = jnp.concatenate([bg, jnp.broadcast_to(eye, (*lead, self.n_stack, self.n_stack))], -1)
++        p_tok = nn.Dense(self.dim)(p_in).reshape(*lead, self.n_stack * k, self.dim)
++        b_tok = nn.Dense(self.dim)(b_in)
++        tokens = jnp.concatenate([p_tok, b_tok], axis=-2)
++
++        # obj_on 이 정확히 0 인 토큰은 -1e9 로 막아 query/key 크기와 무관하게 참조되지 않게 하고,
++        # 나머지는 beta*log(obj_on) 만큼 감점 (beta 는 학습).
++        log_beta = self.param('log_beta', nn.initializers.zeros, ())
++        obj_on = jnp.clip(particles[..., self.obj_on_idx], 0.0, 1.0).reshape(*lead, self.n_stack * k)
++        p_bias = jnp.where(obj_on > 0, jnp.exp(log_beta) * jnp.log(jnp.maximum(obj_on, 1e-30)), -1e9)
++        key_bias = jnp.concatenate([p_bias, jnp.zeros((*lead, self.n_stack))], axis=-1)
++
++        for _ in range(self.num_layers):
++            hn = nn.LayerNorm()(tokens)
++            tokens = tokens + _ObjOnAttention(self.dim, self.num_heads)(hn, hn, key_bias)
++            hn = nn.LayerNorm()(tokens)
++            tokens = tokens + MLP((2 * self.dim, self.dim))(hn)
++
++        queries = self.param('queries', nn.initializers.normal(0.02), (self.num_queries, self.dim))
++        queries = jnp.broadcast_to(queries, (*lead, self.num_queries, self.dim))
++        pooled = _ObjOnAttention(self.dim, self.num_heads)(queries, nn.LayerNorm()(tokens), key_bias)
++        out = nn.LayerNorm()(pooled).reshape(*lead, self.num_queries * self.dim)
++        return MLP(self.mlp_hidden_dims, activate_final=True)(out)
++
++
+ encoder_modules = {
++    'particle_set': ParticleSetEncoder,
++    'particle_attn': ParticleAttnEncoder,
++    'particle_attn_motion': functools.partial(ParticleAttnEncoder, use_motion=True),
+     'impala': ImpalaEncoder,
+     'impala_debug': functools.partial(ImpalaEncoder, num_blocks=1, stack_sizes=(4, 4)),
+     'impala_small': functools.partial(ImpalaEncoder, num_blocks=1),
+diff --git a/utils/evaluation.py b/utils/evaluation.py
+index 98d1eb7..afc783a 100644
+--- a/utils/evaluation.py
++++ b/utils/evaluation.py
+@@ -1,4 +1,6 @@
+ from collections import defaultdict
++from contextlib import contextmanager
++import random
+ 
+ import jax
+ import numpy as np
+@@ -34,6 +36,21 @@ def add_to(dict_of_lists, single_dict):
+         dict_of_lists[k].append(v)
+ 
+ 
++@contextmanager
++def _preserve_global_rng(enabled):
++    """Keep fixed-seed evaluation from advancing the training data RNGs."""
++    if not enabled:
++        yield
++        return
++    numpy_state = np.random.get_state()
++    python_state = random.getstate()
++    try:
++        yield
++    finally:
++        np.random.set_state(numpy_state)
++        random.setstate(python_state)
++
++
+ def evaluate(
+     agent,
+     env,
+@@ -42,6 +59,7 @@ def evaluate(
+     num_video_episodes=0,
+     video_frame_skip=3,
+     eval_temperature=0,
++    eval_seed=None,
+ ):
+     """Evaluate the agent in the environment.
+ 
+@@ -53,53 +71,67 @@ def evaluate(
+         num_video_episodes: Number of episodes to render. These episodes are not included in the statistics.
+         video_frame_skip: Number of frames to skip between renders.
+         eval_temperature: Action sampling temperature.
++        eval_seed: Optional fixed seed. Episode i resets with eval_seed + i and
++            receives its own action RNG. Global NumPy/Python RNG states are
++            restored afterward so evaluation does not affect training samples.
+ 
+     Returns:
+         A tuple containing the statistics, trajectories, and rendered videos.
+     """
+-    actor_fn = supply_rng(agent.sample_actions, rng=jax.random.PRNGKey(np.random.randint(0, 2**32)))
+-    trajs = []
+-    stats = defaultdict(list)
+-
+-    renders = []
+-    for i in trange(num_eval_episodes + num_video_episodes):
+-        traj = defaultdict(list)
+-        should_render = i >= num_eval_episodes
+-
+-        observation, info = env.reset()
+-        done = False
+-        step = 0
+-        render = []
+-        while not done:
+-            action = actor_fn(observations=observation, temperature=eval_temperature)
+-            action = np.array(action)
+-            action = np.clip(action, -1, 1)
+-
+-            next_observation, reward, terminated, truncated, info = env.step(action)
+-            done = terminated or truncated
+-            step += 1
+-
+-            if should_render and (step % video_frame_skip == 0 or done):
+-                frame = env.render().copy()
+-                render.append(frame)
+-
+-            transition = dict(
+-                observation=observation,
+-                next_observation=next_observation,
+-                action=action,
+-                reward=reward,
+-                done=done,
+-                info=info,
+-            )
+-            add_to(traj, transition)
+-            observation = next_observation
+-        if i < num_eval_episodes:
+-            add_to(stats, flatten(info))
+-            trajs.append(traj)
+-        else:
+-            renders.append(np.array(render))
+-
+-    for k, v in stats.items():
+-        stats[k] = np.mean(v)
+-
+-    return stats, trajs, renders
++    with _preserve_global_rng(eval_seed is not None):
++        if eval_seed is None:
++            actor_fn = supply_rng(agent.sample_actions, rng=jax.random.PRNGKey(np.random.randint(0, 2**32)))
++        trajs = []
++        stats = defaultdict(list)
++
++        renders = []
++        for i in trange(num_eval_episodes + num_video_episodes):
++            traj = defaultdict(list)
++            should_render = i >= num_eval_episodes
++
++            if eval_seed is None:
++                observation, info = env.reset()
++            else:
++                episode_seed = eval_seed + i
++                # Some environment wrappers use global RNGs despite reset(seed=...).
++                # Reset those per episode too, independently of previous durations.
++                np.random.seed(episode_seed)
++                random.seed(episode_seed)
++                actor_fn = supply_rng(agent.sample_actions, rng=jax.random.PRNGKey(episode_seed))
++                observation, info = env.reset(seed=episode_seed)
++            done = False
++            step = 0
++            render = []
++            while not done:
++                action = actor_fn(observations=observation, temperature=eval_temperature)
++                action = np.array(action)
++                action = np.clip(action, -1, 1)
++
++                next_observation, reward, terminated, truncated, info = env.step(action)
++                done = terminated or truncated
++                step += 1
++
++                if should_render and (step % video_frame_skip == 0 or done):
++                    frame = env.render().copy()
++                    render.append(frame)
++
++                transition = dict(
++                    observation=observation,
++                    next_observation=next_observation,
++                    action=action,
++                    reward=reward,
++                    done=done,
++                    info=info,
++                )
++                add_to(traj, transition)
++                observation = next_observation
++            if i < num_eval_episodes:
++                add_to(stats, flatten(info))
++                trajs.append(traj)
++            else:
++                renders.append(np.array(render))
++
++        for k, v in stats.items():
++            stats[k] = np.mean(v)
++
++        return stats, trajs, renders
+diff --git a/utils/log_utils.py b/utils/log_utils.py
+index ad82658..b36c588 100644
+--- a/utils/log_utils.py
++++ b/utils/log_utils.py
+@@ -64,9 +64,11 @@ def setup_wandb(
+     project='project',
+     group=None,
+     name=None,
+-    mode='online',
++    mode=None,
+ ):
+     """Set up Weights & Biases for logging."""
++    # WANDB_MODE 를 존중한다 (원래는 'online' 이 하드코딩돼 환경변수가 무시됐다).
++    mode = mode or os.environ.get('WANDB_MODE', 'online')
+     wandb_output_dir = tempfile.mkdtemp()
+     tags = [group] if group is not None else None
+ 
+@@ -78,10 +80,9 @@ def setup_wandb(
+         group=group,
+         dir=wandb_output_dir,
+         name=name,
+-        settings=wandb.Settings(
+-            start_method='thread',
+-            _disable_stats=False,
+-        ),
++        # wandb >= 0.19 는 start_method / _disable_stats 를 Settings 에서 제거했다.
++        # 이 저장소가 고정하던 값은 모두 현재 기본값과 같으므로 그냥 생략한다.
++        settings=wandb.Settings(),
+         mode=mode,
+         save_code=True,
+     )
+diff --git b/utils/particle_masking.py b/utils/particle_masking.py
+new file mode 100644
+index 0000000..9299153
+--- /dev/null
++++ b/utils/particle_masking.py
+@@ -0,0 +1,55 @@
++"""One attribute-masking transform shared by offline batches and live observations.
++
++This reproduces the historical learned-constant intervention: replace xy, scale,
++and appearance when obj_on <= 0.2. Depth, obj_on, background, and particle count
++are unchanged. This is not an attention-key mask or a particle-selection rule.
++"""
++from dataclasses import dataclass
++
++import numpy as np
++
++
++MASK_PREFIX = 'encoder_module.particle_inter_enc.basic_particle_proj.'
++
++
++@dataclass(frozen=True)
++class ParticleAttributeMask:
++    xy: tuple
++    scale: tuple
++    appearance: tuple
++    threshold: float = 0.2
++
++    @classmethod
++    def from_state_dict(cls, state):
++        def values(name, width):
++            value = state[MASK_PREFIX + name]
++            if hasattr(value, 'detach'):
++                value = value.detach().cpu().numpy()
++            value = np.asarray(value, dtype=np.float32)
++            if value.shape != (width,) or not np.isfinite(value).all():
++                raise ValueError(f'Invalid learned mask {name}: {value.shape}')
++            return tuple(float(x) for x in value)
++        return cls(values('xy_mask', 2), values('scale_mask', 2), values('features_mask', 4))
++
++    @classmethod
++    def from_checkpoint(cls, path):
++        import torch
++        state = torch.load(path, map_location='cpu', weights_only=True)
++        return cls.from_state_dict(state)
++
++    def __call__(self, observations, n_stack=3):
++        x = np.asarray(observations)
++        if not np.issubdtype(x.dtype, np.floating):
++            raise ValueError('Particle observations must be floating point.')
++        if n_stack < 1 or x.shape[-1] % n_stack:
++            raise ValueError('Observation width must be divisible by n_stack.')
++        width = x.shape[-1] // n_stack
++        if width < 12 or (width - 2) % 10:
++            raise ValueError(f'Expected K*10+2 features per frame, got {width}.')
++        out = x.copy().reshape(*x.shape[:-1], n_stack, width)
++        p = out[..., :-2].reshape(*out.shape[:-1], (width - 2) // 10, 10)
++        inactive = p[..., 5:6] <= self.threshold
++        p[..., :2] = np.where(inactive, np.asarray(self.xy, dtype=x.dtype), p[..., :2])
++        p[..., 2:4] = np.where(inactive, np.asarray(self.scale, dtype=x.dtype), p[..., 2:4])
++        p[..., 6:] = np.where(inactive, np.asarray(self.appearance, dtype=x.dtype), p[..., 6:])
++        return out.reshape(x.shape)

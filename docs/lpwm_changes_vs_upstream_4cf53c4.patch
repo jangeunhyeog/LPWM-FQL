@@ -1,0 +1,492 @@
+diff --git a/accel_conf.yml b/accel_conf.yml
+index 1757c6b..edd3f23 100644
+--- a/accel_conf.yml
++++ b/accel_conf.yml
+@@ -3,13 +3,14 @@ deepspeed_config: {}
+ distributed_type: MULTI_GPU
+ downcast_bf16: 'no'
+ fsdp_config: {}
++gpu_ids: '2,3'
+ machine_rank: 0
+ main_process_ip: null
+ main_process_port: null
+ main_training_function: main
+ mixed_precision: 'no'
+ num_machines: 1
+-num_processes: 8
++num_processes: 2
+ rdzv_backend: static
+ same_network: true
+ use_cpu: false
+diff --git a/configs/ogbench.json b/configs/ogbench.json
+index 50cc662..0a5d170 100644
+--- a/configs/ogbench.json
++++ b/configs/ogbench.json
+@@ -1,6 +1,7 @@
+ {
+   "ds": "ogbench",
+-  "root": "/home/ubuntu/data/ogbench_ds",
++  "root": "/disk3/intern2/ogbench_lpwm",
++  "tasks": ["scene", "puzzle-3x3", "puzzle-4x4", "cube-double", "cube-triple", "cube-quadruple"],
+   "device": "cuda",
+   "batch_size": 24,
+   "lr": 8e-05,
+@@ -15,7 +16,8 @@
+   "load_model": false,
+   "pretrained_path": null,
+   "start_epoch": 0,
+-  "num_epochs": 1500,
++  "num_epochs": 100,
++  "ckpt_save_freq": 5,
+   "eval_epoch_freq": 1,
+   "warmup_epoch": 1,
+   "patch_size": 8,
+@@ -48,12 +50,12 @@
+   "n_ctx_categories": 8,
+   "n_ctx_classes": 4,
+   "ctx_pool_mode": "none",
+-  "action_condition": false,
++  "action_condition": true,
+   "random_action_condition": false,
+   "random_action_dim": 7,
+   "action_dim": 5,
+   "null_action_embed": false,
+-  "image_goal_condition": true,
++  "image_goal_condition": false,
+   "obj_res_from_fc": 4,
+   "obj_ch_mult_prior": [
+     1,
+@@ -80,7 +82,7 @@
+   "cnn_mid_blocks": false,
+   "use_resblock": false,
+   "mlp_hidden_dim": 256,
+-  "timestep_horizon": 20,
++  "timestep_horizon": 3,
+   "num_static_frames": 1,
+   "predict_delta": false,
+   "beta_dyn": 0.05,
+@@ -94,10 +96,11 @@
+   "pint_dyn_heads": 8,
+   "pint_dim": 512,
+   "run_prefix": "",
+-  "animation_horizon": 60,
+-  "cond_steps": 2,
++  "animation_horizon": 4,
++  "cond_steps": 3,
+   "eval_im_metrics": true,
+   "ctx_for_eval": true,
+   "animation_fps": 12.0,
+-  "iou_thresh": 0.2
+-}
+\ No newline at end of file
++  "iou_thresh": 0.2,
++  "seed": 0
++}
+diff --git a/datasets/get_dataset.py b/datasets/get_dataset.py
+index 2108113..87eebe6 100644
+--- a/datasets/get_dataset.py
++++ b/datasets/get_dataset.py
+@@ -16,7 +16,7 @@ from torchvision.datasets import CIFAR10
+ from torchvision.transforms import ToTensor
+ 
+ 
+-def get_video_dataset(ds, root, seq_len=1, mode='train', image_size=128):
++def get_video_dataset(ds, root, seq_len=1, mode='train', image_size=128, tasks=None):
+     # load data
+     if ds == "traffic":
+         dataset = TrafficDataset(path_to_npy=root, image_size=image_size, mode=mode, sample_length=seq_len)
+@@ -44,7 +44,8 @@ def get_video_dataset(ds, root, seq_len=1, mode='train', image_size=128):
+     elif ds == "sketchy":
+         dataset = SketchyVideoDataset(root=root, mode=mode, sample_length=seq_len, image_size=image_size)
+     elif ds == "ogbench":
+-        dataset = OGBenchDataset(root=root, mode=mode, sample_length=seq_len, image_size=image_size)
++        kwargs = {'tasks': tuple(tasks)} if tasks is not None else {}
++        dataset = OGBenchDataset(root=root, mode=mode, sample_length=seq_len, image_size=image_size, **kwargs)
+     else:
+         raise NotImplementedError
+     return dataset
+diff --git a/datasets/ogbench_ds.py b/datasets/ogbench_ds.py
+index 0fdc0d0..66a6dc2 100644
+--- a/datasets/ogbench_ds.py
++++ b/datasets/ogbench_ds.py
+@@ -33,7 +33,8 @@ def list_images_in_dir(path):
+ 
+ class OGBenchDataset(Dataset):
+     def __init__(self, root, mode, ep_len=1001, sample_length=10, image_size=64, dense=False, clips_per_video=50,
+-                 tasks=("cube", "scene"), force_cache_rebuild=False, use_cache=True, max_goal_dist=70):
++                 tasks=("scene", "puzzle-3x3", "puzzle-4x4", "cube-double", "cube-triple", "cube-quadruple"),
++                 force_cache_rebuild=False, use_cache=True, max_goal_dist=70):
+         # ep_len is max episode length
+         assert mode in ['train', 'val', 'valid', 'validation', 'test']
+         if mode in ["val", "valid", "validation", "test"]:
+@@ -45,13 +46,8 @@ class OGBenchDataset(Dataset):
+         self.image_size = image_size
+         self.sample_length = sample_length
+         self.tasks = tasks
+-        self.task_folders = []
++        self.task_folders = [osp.join(root, t, self.mode) for t in self.tasks]
+         self.max_goal_dist = max_goal_dist
+-        if "cube" in self.tasks:
+-            self.task_folders.append(osp.join(root, "cube", self.mode))
+-
+-        if "scene" in self.tasks:
+-            self.task_folders.append(osp.join(root, "scene", self.mode))
+         # Get all numbers
+         self.folders = []
+         for d in self.task_folders:
+@@ -59,7 +55,8 @@ class OGBenchDataset(Dataset):
+             episodes.sort(key=lambda x: int(x[-4:]))
+             self.folders.extend(episodes)
+ 
+-        cache_file = os.path.join(self.root, f"cached_index_{self.mode}.pt")
++        tasks_key = "-".join(sorted(self.tasks))
++        cache_file = os.path.join(self.root, f"cached_index_{self.mode}_{tasks_key}.pt")
+ 
+         self.episodes = []
+         self.episodes_metadata = []
+diff --git a/eval/eval_gen_metrics.py b/eval/eval_gen_metrics.py
+index cfae94c..eccc120 100644
+--- a/eval/eval_gen_metrics.py
++++ b/eval/eval_gen_metrics.py
+@@ -67,8 +67,10 @@ def eval_lpwm_im_metric(model, device, config, timestep_horizon=50, val_mode='va
+     action_condition = config.get('action_condition', False)
+     language_condition = config.get('language_condition', False)
+     img_goal_condition = config.get('image_goal_condition', False)
++    tasks = config.get('tasks', None)
+ 
+-    dataset = get_video_dataset(ds, root, seq_len=timestep_horizon, mode=val_mode, image_size=image_size)
++    dataset = get_video_dataset(ds, root, seq_len=timestep_horizon, mode=val_mode, image_size=image_size,
++                                tasks=tasks)
+ 
+     dataloader = DataLoader(dataset, shuffle=False, batch_size=batch_size, num_workers=0, drop_last=False)
+     model_timestep_horizon = model.timestep_horizon
+diff --git a/eval/eval_model.py b/eval/eval_model.py
+index 69a8b91..1e4a701 100644
+--- a/eval/eval_model.py
++++ b/eval/eval_model.py
+@@ -158,7 +158,9 @@ def evaluate_validation_elbo_dyn(model, config, epoch, batch_size=100, recon_los
+     language_condition = config.get('language_condition', False)
+     use_ep_done_mask = config.get('ep_done_mask', False)
+     img_goal_condition = config.get('image_goal_condition', False)
+-    dataset = get_video_dataset(ds, root, seq_len=timestep_horizon + 1, mode='valid', image_size=image_size)
++    tasks = config.get('tasks', None)
++    dataset = get_video_dataset(ds, root, seq_len=timestep_horizon + 1, mode='valid', image_size=image_size,
++                                tasks=tasks)
+ 
+     dataloader = DataLoader(dataset, shuffle=True, batch_size=batch_size, num_workers=4, drop_last=False)
+ 
+@@ -297,9 +299,10 @@ def animate_trajectory_lpwm(model, config, epoch, device=torch.device('cpu'), fi
+     action_condition = config.get('action_condition', False)
+     language_condition = config.get('language_condition', False)
+     img_goal_condition = config.get('image_goal_condition', False)
++    tasks = config.get('tasks', None)
+ 
+     mode = 'train' if train else "valid"
+-    dataset = get_video_dataset(ds, root, seq_len=timestep_horizon, mode=mode, image_size=image_size)
++    dataset = get_video_dataset(ds, root, seq_len=timestep_horizon, mode=mode, image_size=image_size, tasks=tasks)
+ 
+     batch_size = max(1, num_trajetories)
+     dataloader = DataLoader(dataset, shuffle=True, batch_size=batch_size, num_workers=4, drop_last=False)
+diff --git a/models.py b/models.py
+index 79de770..479de83 100644
+--- a/models.py
++++ b/models.py
+@@ -130,7 +130,8 @@ class DLP(nn.Module):
+                  init_ssm_last_layer=True,  # spatial softmax initialization
+                  init_conv_layers=True,  # initialize conv layers with normal dist
+                  init_conv_fg_std=0.02,  # std for conv fg normal dist
+-                 init_conv_bg_std=0.005,  # std for conv bg normal dist (<fg -> prioritize fg in learning)
++                 init_conv_bg_std=0.005,  # std for conv bg normal dist (<fg -> prioritize fg in learning),
++                 obj_reg_power=2.0
+                  ):
+         super(DLP, self).__init__()
+         """
+@@ -314,6 +315,12 @@ class DLP(nn.Module):
+                              torch.tensor(np.log(0.75 * self.anchor_s / (1 - 0.75 * self.anchor_s + 1e-5))))
+         self.register_buffer('logvar_scale_p', torch.log(torch.tensor(scale_std ** 2)))
+         self.register_buffer('logvar_offset_p', torch.log(torch.tensor(offset_std ** 2)))
++        # loss_obj_reg 의 지수. 논문 eq.(5)는 L_reg = sum_m (z_t^m)^2, 즉 particle별로
++        # 제곱한 뒤 합산 (obj_reg_power=2 가 논문 기본값, 1 = 선형 완화).
++        # (과거 버그: 합산 후 제곱하면 (sum z)^2 이 되어 n번째 particle의 한계 비용이
++        # (2n-1)로 커지고 particle이 많이 필요한 태스크(puzzle 등)가 구조적으로 불리해짐
++        # -> element-wise 제곱 후 합산으로 수정함, PROGRESS.md 참고)
++        self.obj_reg_power = obj_reg_power
+         self.register_buffer('obj_on_a_p', torch.tensor(obj_on_alpha))
+         self.register_buffer('obj_on_b_p', torch.tensor(obj_on_beta))
+ 
+@@ -1626,10 +1633,10 @@ class DLP(nn.Module):
+             mu_score_dyn_prior = mu_score_dyn[:, num_static - 1:].reshape(-1, *mu_score_dyn.shape[2:])
+             logvar_score_dyn_prior = logvar_score_dyn[:, num_static - 1:].reshape(-1, *logvar_score_dyn.shape[2:])
+ 
+-            loss_kl_score_dyn = calc_kl_jit(mu=mu_score_dyn_post.view(-1, mu_score_dyn_post.shape[-1]),
+-                                            logvar=logvar_score_dyn_post.view(-1, logvar_score_dyn_post.shape[-1]),
+-                                            mu_o=mu_score_dyn_prior.view(-1, mu_score_dyn_prior.shape[-1]),
+-                                            logvar_o=logvar_score_dyn_prior.view(-1, logvar_score_dyn_prior.shape[-1]),
++            loss_kl_score_dyn = calc_kl_jit(mu=mu_score_dyn_post.reshape(-1, mu_score_dyn_post.shape[-1]),
++                                            logvar=logvar_score_dyn_post.reshape(-1, logvar_score_dyn_post.shape[-1]),
++                                            mu_o=mu_score_dyn_prior.reshape(-1, mu_score_dyn_prior.shape[-1]),
++                                            logvar_o=logvar_score_dyn_prior.reshape(-1, logvar_score_dyn_prior.shape[-1]),
+                                             reduce='none')
+             loss_kl_score_dyn = (loss_kl_score_dyn.view(mu_score_dyn_post.shape[0],
+                                                         mu_score_dyn_post.shape[1])).sum(-1)
+@@ -1769,7 +1776,12 @@ class DLP(nn.Module):
+             norm_f = 1
+ 
+         # obj regularization
+-        loss_obj_reg = (((kl_mask_0.sum(-1) ** 2) * done_mask_0).sum(-1)).mean()
++        # paper eq. (5): L_reg = sum_m (z_t^m)^obj_reg_power, i.e. the power is applied
++        # per-particle BEFORE summing over particles. Applying it after the sum instead
++        # (as in the original code) computes (sum_m z_t^m)^power, which for power=2 is a
++        # different, much harsher quantity that grows quadratically with the number of
++        # active particles and unfairly penalizes tasks needing many particles (e.g. puzzle).
++        loss_obj_reg = ((((kl_mask_0 ** self.obj_reg_power).sum(-1)) * done_mask_0).sum(-1)).mean()
+ 
+         # total losses
+         loss_kl = loss_kl_kp + loss_kl_scale + loss_kl_obj_on + loss_kl_depth + kl_balance * loss_kl_feat
+@@ -1954,7 +1966,7 @@ class DLP(nn.Module):
+         loss_kl_static = loss_kl
+         n_particles = self.n_kp_prior + 1  # K fg + 1 bg
+ 
+-        loss_obj_reg = (kl_mask.sum(-1) ** 2).mean()
++        loss_obj_reg = ((kl_mask ** self.obj_reg_power).sum(-1)).mean()
+         loss = beta_rec * loss_rec + beta_kl * loss_kl + beta_obj * loss_obj_reg
+         loss_kl_dyn = torch.tensor(0.0, device=x.device)
+         loss_scale = 0.1 if recon_loss_type == 'mse' else 0.01
+@@ -2045,24 +2057,24 @@ def calc_dynamic_kl(mu_post, logvar_post, mu_prior, logvar_prior,
+     # n_prior = mu_prior.shape[1]
+ 
+     # calc batch pairwise kls
+-    loss_kl_kp = calc_kl_jit(mu=mu_post.view(-1, mu_post.shape[-1]),
+-                             logvar=logvar_post.view(-1, logvar_post.shape[-1]),
+-                             mu_o=mu_prior.view(-1, mu_prior.shape[-1]),
+-                             logvar_o=logvar_prior.view(-1, logvar_prior.shape[-1]),
++    loss_kl_kp = calc_kl_jit(mu=mu_post.reshape(-1, mu_post.shape[-1]),
++                             logvar=logvar_post.reshape(-1, logvar_post.shape[-1]),
++                             mu_o=mu_prior.reshape(-1, mu_prior.shape[-1]),
++                             logvar_o=logvar_prior.reshape(-1, logvar_prior.shape[-1]),
+                              reduce='none', balance=balance)
+     loss_kl_kp = (loss_kl_kp.view(bs, n_particles) * kl_mask).sum(-1)
+ 
+-    loss_kl_depth = calc_kl_jit(mu=mu_depth_post.view(-1, mu_depth_post.shape[-1]),
+-                                logvar=logvar_depth_post.view(-1, logvar_depth_post.shape[-1]),
+-                                mu_o=mu_depth_prior.view(-1, mu_depth_prior.shape[-1]),
+-                                logvar_o=logvar_depth_prior.view(-1, logvar_depth_prior.shape[-1]),
++    loss_kl_depth = calc_kl_jit(mu=mu_depth_post.reshape(-1, mu_depth_post.shape[-1]),
++                                logvar=logvar_depth_post.reshape(-1, logvar_depth_post.shape[-1]),
++                                mu_o=mu_depth_prior.reshape(-1, mu_depth_prior.shape[-1]),
++                                logvar_o=logvar_depth_prior.reshape(-1, logvar_depth_prior.shape[-1]),
+                                 reduce='none', balance=balance)
+     loss_kl_depth = (loss_kl_depth.view(bs, n_particles) * kl_mask).sum(-1)
+ 
+-    loss_kl_scale = calc_kl_jit(mu=mu_scale_post.view(-1, mu_scale_post.shape[-1]),
+-                                logvar=logvar_scale_post.view(-1, logvar_scale_post.shape[-1]),
+-                                mu_o=mu_scale_prior.view(-1, mu_scale_prior.shape[-1]),
+-                                logvar_o=logvar_scale_prior.view(-1, logvar_scale_prior.shape[-1]),
++    loss_kl_scale = calc_kl_jit(mu=mu_scale_post.reshape(-1, mu_scale_post.shape[-1]),
++                                logvar=logvar_scale_post.reshape(-1, logvar_scale_post.shape[-1]),
++                                mu_o=mu_scale_prior.reshape(-1, mu_scale_prior.shape[-1]),
++                                logvar_o=logvar_scale_prior.reshape(-1, logvar_scale_prior.shape[-1]),
+                                 reduce='none', balance=balance)
+     loss_kl_scale = (loss_kl_scale.view(bs, n_particles) * kl_mask).sum(-1)
+ 
+@@ -2080,10 +2092,10 @@ def calc_dynamic_kl(mu_post, logvar_post, mu_prior, logvar_prior,
+         loss_kl_bg = calc_kl_categorical(logits_bg_dyn_post, logits_bg_dyn_prior,
+                                          num_classes=n_bg_classes, reduce='none', balance=balance)
+     else:
+-        loss_kl_features = calc_kl_jit(mu=mu_features_post.view(-1, mu_features_post.shape[-1]),
+-                                       logvar=logvar_features_post.view(-1, logvar_features_post.shape[-1]),
+-                                       mu_o=mu_features_prior.view(-1, mu_features_prior.shape[-1]),
+-                                       logvar_o=logvar_features_prior.view(-1, logvar_features_prior.shape[-1]),
++        loss_kl_features = calc_kl_jit(mu=mu_features_post.reshape(-1, mu_features_post.shape[-1]),
++                                       logvar=logvar_features_post.reshape(-1, logvar_features_post.shape[-1]),
++                                       mu_o=mu_features_prior.reshape(-1, mu_features_prior.shape[-1]),
++                                       logvar_o=logvar_features_prior.reshape(-1, logvar_features_prior.shape[-1]),
+                                        reduce='none', balance=balance)
+         loss_kl_features = (loss_kl_features.view(bs, n_particles) * kl_mask).sum(-1)
+         loss_kl_bg = calc_kl_jit(mu=mu_bg_post, logvar=logvar_bg_post, mu_o=mu_bg_prior, logvar_o=logvar_bg_prior,
+@@ -2096,10 +2108,10 @@ def calc_dynamic_kl(mu_post, logvar_post, mu_prior, logvar_prior,
+         obj_on_a_prior = obj_on_a_prior.unsqueeze(-1)
+         obj_on_b_prior = obj_on_b_prior.unsqueeze(-1)
+ 
+-    loss_kl_obj_on = calc_kl_beta_dist(obj_on_a_post.view(-1, obj_on_a_post.shape[-1]),
+-                                       obj_on_b_post.view(-1, obj_on_b_post.shape[-1]),
+-                                       obj_on_a_prior.view(-1, obj_on_a_prior.shape[-1]),
+-                                       obj_on_b_prior.view(-1, obj_on_b_prior.shape[-1]),
++    loss_kl_obj_on = calc_kl_beta_dist(obj_on_a_post.reshape(-1, obj_on_a_post.shape[-1]),
++                                       obj_on_b_post.reshape(-1, obj_on_b_post.shape[-1]),
++                                       obj_on_a_prior.reshape(-1, obj_on_a_prior.shape[-1]),
++                                       obj_on_b_prior.reshape(-1, obj_on_b_prior.shape[-1]),
+                                        reduce='none', balance=balance)
+     if apply_mask_on_obj_on:
+         loss_kl_obj_on = (loss_kl_obj_on.view(bs, n_particles) * kl_mask).sum(-1)
+diff --git a/train_lpwm.py b/train_lpwm.py
+index 43e6282..75582fc 100644
+--- a/train_lpwm.py
++++ b/train_lpwm.py
+@@ -19,7 +19,7 @@ from models import DLP
+ from datasets.get_dataset import get_video_dataset
+ # util functions
+ from utils.util_func import plot_keypoints_on_image_batch, prepare_logdir, save_config, log_line, \
+-    plot_bb_on_image_batch_from_z_scale_nms, plot_bb_on_image_batch_from_masks_nms, create_segmentation_map, get_config, \
++    plot_bb_on_image_batch_from_z_scale_nms, plot_bb_on_image_batch_from_masks_nms, create_segmentation_map, get_config, set_seed, \
+     LinearWithWarmupScheduler, format_epoch_summary, plot_training_metrics, save_metrics_data, save_code_backup
+ from eval.eval_model import evaluate_validation_elbo_dyn, animate_trajectory_lpwm
+ from eval.eval_gen_metrics import eval_lpwm_im_metric
+@@ -36,6 +36,12 @@ def train_ddlp(config_path='./configs/balls.json'):
+     except FileNotFoundError:
+         raise SystemExit("config file not found")
+     hparams = config  # to save a copy of the hyper-parameters
++
++    # reproducibility: no seeding unless the config asks for it
++    seed = set_seed(config.get('seed', None))
++    if seed is not None:
++        print(f'seeding run with seed={seed}')
++
+     device = config['device']
+     if 'cuda' in device:
+         device = torch.device(f'{device}' if torch.cuda.is_available() else 'cpu')
+@@ -160,8 +166,12 @@ def train_ddlp(config_path='./configs/balls.json'):
+     # image goal condition
+     img_goal_condition = config.get('image_goal_condition', False)
+ 
++    # ogbench: optional subset of tasks (e.g. for smoke tests)
++    tasks = config.get('tasks', None)
++
+     # load data
+-    dataset = get_video_dataset(ds, root, seq_len=timestep_horizon + 1, mode='train', image_size=image_size)
++    dataset = get_video_dataset(ds, root, seq_len=timestep_horizon + 1, mode='train', image_size=image_size,
++                                tasks=tasks)
+     dataloader = DataLoader(dataset, shuffle=True, batch_size=batch_size, num_workers=4, pin_memory=True,
+                             drop_last=True)
+     # model
+@@ -248,6 +258,7 @@ def train_ddlp(config_path='./configs/balls.json'):
+                 language_embed_dim=language_embed_dim,  # embedding dimension for each token
+                 language_max_len=language_max_len,  # maximum tokens per prompt
+                 img_goal_condition=img_goal_condition,  # condition the future on image goal
++                obj_reg_power=config.get('obj_reg_power', 2.0),  # 2=원본(제곱), 1=선형
+                 ).to(device)
+     model_info = model.info()
+     print(model.info())
+@@ -548,7 +559,10 @@ def train_ddlp(config_path='./configs/balls.json'):
+                                         dim=0).data.cpu(), '{}/image_{}.jpg'.format(fig_dir, epoch),
+                               nrow=8, pad_value=1)
+ 
+-            torch.save(model.state_dict(), os.path.join(save_dir, f'{ds}_gddlp{run_prefix}.pth'))
++            # epoch별 스냅샷은 `ckpt_save_freq` epoch마다 + 마지막 epoch에만 저장
++            ckpt_save_freq = config.get('ckpt_save_freq', 5)
++            if (epoch % ckpt_save_freq == 0) or (epoch == num_epochs - 1):
++                torch.save(model.state_dict(), os.path.join(save_dir, f'{ds}_gddlp{run_prefix}_epoch{epoch}.pth'))
+             animate_trajectory_lpwm(model, config, epoch, device=device, fig_dir=fig_dir,
+                                     timestep_horizon=animation_horizon, num_trajetories=1,
+                                     train=True, cond_steps=cond_steps)
+diff --git a/train_lpwm_accelerate.py b/train_lpwm_accelerate.py
+index d14dc8d..0f99ee4 100644
+--- a/train_lpwm_accelerate.py
++++ b/train_lpwm_accelerate.py
+@@ -5,11 +5,13 @@ We use HuggingFace Accelerate: https://huggingface.co/docs/accelerate/index
+ 2. Set "num_processes": NUM_GPUS in `accel_conf.json/yaml`
+ NUM_GPUS = len(GPUS)
+ """
+-GPUS = ["0", "1", "2", "3"]
+-# GPUS = ["0", "1", "2", "3", "4", "5", "6", "7"]
+ # imports
+ import os
+ 
++# 사용할 물리 GPU. 기본값은 기존과 동일한 2,3 이고, 환경변수로 덮어쓸 수 있다.
++# (이 스크립트는 CUDA_VISIBLE_DEVICES 를 스스로 설정하므로, 셸에서 주는 값은 무시된다.)
++GPUS = [g.strip() for g in os.environ.get("LPWM_GPUS", "2,3").split(",") if g.strip()]
++
+ # os.environ["NCCL_P2P_LEVEL"] = "NVL"  # uncomment if torch-distributed/accelerate hangs because old linux kernel
+ os.environ["CUDA_VISIBLE_DEVICES"] = ", ".join(GPUS)  # "0, 1, 2, 3"
+ import numpy as np
+@@ -30,7 +32,7 @@ from models import DLP
+ from datasets.get_dataset import get_video_dataset
+ # util functions
+ from utils.util_func import plot_keypoints_on_image_batch, prepare_logdir, save_config, log_line, \
+-    plot_bb_on_image_batch_from_z_scale_nms, plot_bb_on_image_batch_from_masks_nms, create_segmentation_map, get_config, \
++    plot_bb_on_image_batch_from_z_scale_nms, plot_bb_on_image_batch_from_masks_nms, create_segmentation_map, get_config, set_seed, \
+     LinearWithWarmupScheduler, format_epoch_summary, plot_training_metrics, save_metrics_data, save_code_backup
+ from eval.eval_model import evaluate_validation_elbo_dyn, animate_trajectory_lpwm
+ from eval.eval_gen_metrics import eval_lpwm_im_metric
+@@ -53,6 +55,11 @@ def train_ddlp(config_path='./configs/balls.json'):
+     # in conf: "num_processes": num_visible_gpus
+     hparams = config  # to save a copy of the hyper-parameters
+ 
++    # reproducibility: no seeding unless the config asks for it
++    seed = set_seed(config.get('seed', None))
++    if seed is not None:
++        accelerator.print(f'seeding run with seed={seed}')
++
+     # data and general
+     ds = config['ds']
+     ch = config['ch']  # image channels
+@@ -171,8 +178,12 @@ def train_ddlp(config_path='./configs/balls.json'):
+     # image goal condition
+     img_goal_condition = config.get('image_goal_condition', False)
+ 
++    # ogbench: optional subset of tasks (e.g. for smoke tests)
++    tasks = config.get('tasks', None)
++
+     # load data
+-    dataset = get_video_dataset(ds, root, seq_len=timestep_horizon + 1, mode='train', image_size=image_size)
++    dataset = get_video_dataset(ds, root, seq_len=timestep_horizon + 1, mode='train', image_size=image_size,
++                                tasks=tasks)
+     dataloader = DataLoader(dataset, shuffle=True, batch_size=batch_size, num_workers=4, pin_memory=True,
+                             drop_last=True)
+     # model
+@@ -259,6 +270,7 @@ def train_ddlp(config_path='./configs/balls.json'):
+                 language_embed_dim=language_embed_dim,  # embedding dimension for each token
+                 language_max_len=language_max_len,  # maximum tokens per prompt
+                 img_goal_condition=img_goal_condition,  # condition the future on image goal
++                obj_reg_power=config.get('obj_reg_power', 2.0),  # 2=원본(제곱), 1=선형
+                 )
+     model_info = model.info()
+     if accelerator.is_main_process:
+@@ -575,7 +587,11 @@ def train_ddlp(config_path='./configs/balls.json'):
+                                             dim=0).data.cpu(), '{}/image_{}.jpg'.format(fig_dir, epoch),
+                                   nrow=8, pad_value=1)
+ 
+-                accelerator.save(unwrapped_model.state_dict(), os.path.join(save_dir, f'{ds}_gddlp{run_prefix}.pth'))
++                # epoch별 스냅샷은 `ckpt_save_freq` epoch마다 + 마지막 epoch에만 저장
++                # (best/best_lpips 체크포인트는 아래에서 별도로 항상 갱신됨)
++                ckpt_save_freq = config.get('ckpt_save_freq', 5)
++                if (epoch % ckpt_save_freq == 0) or (epoch == num_epochs - 1):
++                    accelerator.save(unwrapped_model.state_dict(), os.path.join(save_dir, f'{ds}_gddlp{run_prefix}_epoch{epoch}.pth'))
+             animate_trajectory_lpwm(model.module, config, epoch, device=accelerator.device, fig_dir=fig_dir,
+                                     timestep_horizon=animation_horizon, num_trajetories=1,
+                                     accelerator=accelerator, train=True, cond_steps=cond_steps)
+diff --git a/utils/util_func.py b/utils/util_func.py
+index e0bfcd6..dbb8894 100644
+--- a/utils/util_func.py
++++ b/utils/util_func.py
+@@ -15,6 +15,7 @@ import cv2
+ import datetime
+ import os
+ import json
++import random
+ import imageio
+ import fnmatch
+ import zipfile
+@@ -636,6 +637,22 @@ def get_config(fpath):
+     return config
+ 
+ 
++def set_seed(seed):
++    """Seed python/numpy/torch RNGs for reproducible runs.
++
++    A `seed` of None is a no-op, preserving the previous (unseeded) behaviour
++    for configs that don't specify one.
++    """
++    if seed is None:
++        return None
++    seed = int(seed)
++    random.seed(seed)
++    np.random.seed(seed)
++    torch.manual_seed(seed)
++    torch.cuda.manual_seed_all(seed)
++    return seed
++
++
+ def log_line(src_dir, line):
+     log_file = os.path.join(src_dir, 'log.txt')
+     with open(log_file, 'a') as fp:
